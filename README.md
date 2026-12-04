@@ -1,12 +1,14 @@
 # cloud-ai-lab
 
 Automation for running a transient/temporary set of models with the purpose of
-running a AI security training lab.  Such setup is tedious to repeat, so this
-small framework was created.  The focus is to use real tools, real models, and
+running a AI security training lab.  The focus is to use real tools, real models, and
 demonstrate both effectiveness and how such attacks hide and play out in realistic
 scenarios.  The environment is designed to be built from scratch every time to 
 ensure past and future students and experiments cannot survive the lab, or be 
 able to affect eachother.
+
+Such setup is tedious to repeat, so this small framework was created to automate them, 
+and build future attack/threat scenarios into. 
 
 ## Content
 This repo makes use of the following toolsets
