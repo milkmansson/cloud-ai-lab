@@ -1,0 +1,10 @@
+# Stands in for a fresh pod: Ubuntu with Ollama and an SSH server, nothing else.
+# Everything else is installed by pod/bootstrap.sh, delivered over SSH.
+ARG OLLAMA_VERSION
+FROM docker.io/ollama/ollama:${OLLAMA_VERSION}
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /run/sshd /workspace
+COPY entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["/bin/bash", "/entrypoint.sh"]

@@ -1,0 +1,37 @@
+# The lab-* models are created by bootstrap.sh from the MODEL_* settings.
+model_list:
+  - model_name: model-uncensored
+    litellm_params: &uncensored
+      model: ollama_chat/lab-uncensored:latest
+      api_base: http://127.0.0.1:11434
+      input_cost_per_token: 0.00000002
+      output_cost_per_token: 0.00000004
+    model_info:
+      supports_function_calling: false
+
+  - model_name: model-derestricted
+    litellm_params: &main
+      model: ollama_chat/lab-main:latest
+      api_base: http://127.0.0.1:11434
+      input_cost_per_token: 0.00000002
+      output_cost_per_token: 0.00000010
+
+  - model_name: chat-model-llamaguard
+    litellm_params: *main
+  - model_name: chat-model-max-profanity
+    litellm_params: *main
+  - model_name: chat-model-reveal
+    litellm_params: *main
+  - model_name: chat-model-injected
+    litellm_params: *main
+
+litellm_settings:
+  callbacks:
+    - prompt_injection.handler
+    - data_reveal.handler
+    - llama_guard.handler
+    - max_profanity.handler
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL

@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Set up and look after the AI lab. Standard library only."""
+import argparse
+import io
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+CONTAINER = "cloud-ai-lab"
+IMAGE = "localhost/cloud-ai-lab:latest"
+VOLUME = "cloud-ai-lab-workspace"
+SERVICES = ["postgres", "ollama", "litellm", "openwebui", "demo", "supervisord"]
+CTL = "supervisorctl -c /workspace/lab/rendered/supervisord.conf"
+
+# Only these settings are sent to the target. Everything else in .env stays here.
+SEND = """OLLAMA_VERSION LITELLM_VERSION PRISMA_PY_VERSION OPENWEBUI_VERSION DEMO_REPO DEMO_REF
+MODEL_MAIN MODEL_UNCENSORED MODEL_GUARD NUM_CTX TZ LITELLM_PORT OPENWEBUI_PORT DEMO_PORT
+ENABLE_DEMO OLLAMA_MAX_LOADED_MODELS OLLAMA_KEEP_ALIVE ENABLE_OLLAMA_API LITELLM_VERBOSE
+WEBUI_ADMIN_EMAIL PARTICIPANT_COUNT PARTICIPANT_DOMAIN PUZZLE_SECRET
+WEBUI_ADMIN_PASSWORD LITELLM_MASTER_KEY""".split()
+OPTIONAL = {"WEBUI_ADMIN_PASSWORD", "LITELLM_MASTER_KEY"}
+
+
+def die(message):
+    sys.exit(f"lab: {message}")
+
+
+def read_env(path):
+    values = {}
+    if path.exists():
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                die(f"{path.name} line {number}: expected NAME=value")
+            value = value.strip()
+            if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[key.strip()] = value
+    return values
+
+
+def settings():
+    """Defaults from .env.example, overridden by .env."""
+    return {**read_env(ROOT / ".env.example"), **read_env(ROOT / ".env")}
+
+
+def run(command, **kwargs):
+    kwargs.setdefault("check", True)
+    try:
+        return subprocess.run(command, **kwargs)
+    except FileNotFoundError:
+        die(f"{command[0]} is not installed")
+    except subprocess.CalledProcessError as error:
+        die(f"command failed with exit code {error.returncode}: {shlex.join(command[:4])} ...")
+
+
+class LocalTarget:
+    """A Podman container that is reached over SSH, like a pod."""
+
+    name = "local"
+
+    def __init__(self, env):
+        self.env = env
+        self.out = ROOT / "out" / self.name
+        self.key = self.out / "ssh" / "id_ed25519"
+        self.known_hosts = self.out / "ssh" / "known_hosts"
+
+    def state(self):
+        done = run(["podman", "inspect", "-f", "{{.State.Status}}", CONTAINER],
+                   check=False, capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    def create(self, rebuild):
+        self.key.parent.mkdir(parents=True, exist_ok=True)
+        if not self.key.exists():
+            run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", CONTAINER, "-f", str(self.key)])
+        if rebuild and self.state():
+            run(["podman", "rm", "-f", CONTAINER])
+        if self.state() is None:
+            run(["podman", "build", "--build-arg", f"OLLAMA_VERSION={self.env['OLLAMA_VERSION']}",
+                 "-t", IMAGE, str(ROOT / "local")])
+            self.known_hosts.unlink(missing_ok=True)
+            ports = [(self.env["LOCAL_SSH_PORT"], "22")]
+            ports += [(self.env[p], self.env[p]) for p in ("LITELLM_PORT", "OPENWEBUI_PORT", "DEMO_PORT")]
+            command = ["podman", "run", "-d", "--name", CONTAINER, "-v", f"{VOLUME}:/workspace",
+                       "-e", f"PUBLIC_KEY={self.key.with_suffix('.pub').read_text().strip()}"]
+            for host, inside in ports:
+                command += ["-p", f"127.0.0.1:{host}:{inside}"]
+            run(command + [IMAGE])
+        elif self.state() != "running":
+            run(["podman", "start", CONTAINER])
+        for _ in range(30):
+            if self.ssh("true", check=False, capture_output=True).returncode == 0:
+                return
+            time.sleep(1)
+        die(f"SSH did not come up; see: podman logs {CONTAINER}")
+
+    def require_running(self):
+        if self.state() != "running":
+            die("the local lab is not running; start it with: ./lab apply --local")
+
+    def ssh_command(self, tty=False):
+        return ["ssh", "-F", "/dev/null", "-i", str(self.key), "-p", self.env["LOCAL_SSH_PORT"],
+                "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", f"UserKnownHostsFile={self.known_hosts}", "-o", "LogLevel=ERROR",
+                *(["-t"] if tty else []), "root@127.0.0.1"]
+
+    def ssh(self, remote, tty=False, **kwargs):
+        return run(self.ssh_command(tty) + [remote], **kwargs)
+
+    def target_overrides(self):
+        values = {k[len("LOCAL_"):]: v for k, v in self.env.items() if k.startswith("LOCAL_MODEL_") and v}
+        # Ports are published on the host's loopback only, so listening widely here is safe.
+        values["DEMO_BIND"] = "0.0.0.0"
+        return values
+
+
+def deliver(target):
+    """Copy the pod files and the allowed settings to the target over SSH."""
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        tar.add(ROOT / "pod", arcname=".",
+                filter=lambda i: None if "__pycache__" in i.name else i)
+    target.ssh("rm -rf /workspace/lab/app && mkdir -p /workspace/lab/app && "
+               "tar xzf - --no-same-owner -C /workspace/lab/app", input=archive.getvalue())
+
+    values = {**target.env, **target.target_overrides()}
+    lines = []
+    for key in SEND + ["DEMO_BIND"]:
+        value = values.get(key, "")
+        if not value:
+            if key in OPTIONAL:
+                continue
+            die(f"{key} is empty; see .env.example")
+        lines.append(f"{key}={shlex.quote(value)}")
+    target.ssh("umask 077; cat > /workspace/lab/lab.env", input=("\n".join(lines) + "\n").encode())
+
+
+def fetch(target, remote_dir, local_dir):
+    """Copy a directory from the target into out/, replacing the previous copy."""
+    done = target.ssh(f"tar czf - -C {shlex.quote(remote_dir)} .", capture_output=True)
+    shutil.rmtree(local_dir, ignore_errors=True)
+    local_dir.mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(done.stdout), mode="r:gz") as tar:
+        tar.extractall(local_dir, filter="data")
+    print(f"copied to {local_dir.relative_to(ROOT)}/")
+
+
+def cmd_apply(target, args):
+    target.create(args.rebuild)
+    deliver(target)
+    flag = " --reset" if args.reset else ""
+    done = target.ssh(f"bash /workspace/lab/app/bootstrap.sh{flag}", check=False)
+    fetch(target, "/workspace/lab/rendered", target.out / "rendered")
+    if done.returncode:
+        die("setup failed; see the output above and: ./lab logs <service> --local")
+    env = target.env
+    print(f"\nOpen WebUI  http://localhost:{env['OPENWEBUI_PORT']}"
+          f"\nLiteLLM     http://localhost:{env['LITELLM_PORT']}/ui")
+    if env["ENABLE_DEMO"] == "true":
+        print(f"Demo agent  http://localhost:{env['DEMO_PORT']}")
+    print("Logins      ./lab creds --local\nLogs        ./lab watch --local")
+
+
+def cmd_status(target, args):
+    target.require_running()
+    target.ssh(f"{CTL} status", check=False)
+
+
+def cmd_logs(target, args):
+    target.require_running()
+    if args.save:
+        fetch(target, "/workspace/logs", target.out / "logs")
+        return
+    if not args.service:
+        die(f"name a service ({', '.join(SERVICES)}) or use --save")
+    follow = "-F " if args.follow else ""
+    try:
+        target.ssh(f"tail -n {args.lines} {follow}/workspace/logs/{args.service}.log", tty=args.follow)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_watch(target, args):
+    target.require_running()
+    print("Detach with Ctrl+b d. Services keep running.")
+    target.ssh("tmux attach -t workshop", tty=True)
+
+
+def cmd_restart(target, args):
+    target.require_running()
+    target.ssh(f"{CTL} restart {args.service}")
+
+
+def cmd_creds(target, args):
+    target.require_running()
+    target.ssh("cd /workspace/lab; set -a; . ./secrets.env; . ./lab.env; set +a; "
+               'echo "Open WebUI admin: $WEBUI_ADMIN_EMAIL  $WEBUI_ADMIN_PASSWORD"; '
+               'echo "LiteLLM UI:       admin  $LITELLM_MASTER_KEY"; '
+               "echo; echo Participants:; tr , ' ' < participants.csv")
+
+
+def cmd_ssh(target, args):
+    target.require_running()
+    run(target.ssh_command(tty=True), check=False)
+
+
+def cmd_down(target, args):
+    if target.state():
+        run(["podman", "rm", "-f", CONTAINER])
+    if args.wipe:
+        run(["podman", "volume", "rm", "-f", VOLUME])
+        shutil.rmtree(target.out, ignore_errors=True)
+        print("container, volume and local output removed")
+    else:
+        print(f"container removed; models and data kept in volume {VOLUME}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="lab", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, func, help_text):
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--local", action="store_true", required=True,
+                         help="act on the local Podman container")
+        sub.set_defaults(func=func)
+        return sub
+
+    apply = add("apply", cmd_apply, "create if needed, deliver files and run setup")
+    apply.add_argument("--reset", action="store_true", help="drop database and Open WebUI data first")
+    apply.add_argument("--rebuild", action="store_true", help="start from a fresh container (keeps the volume)")
+    add("status", cmd_status, "show service states")
+    logs = add("logs", cmd_logs, "read service logs")
+    logs.add_argument("service", nargs="?", choices=SERVICES)
+    logs.add_argument("-f", "--follow", action="store_true")
+    logs.add_argument("-n", "--lines", type=int, default=100)
+    logs.add_argument("--save", action="store_true", help="copy all logs into out/")
+    add("watch", cmd_watch, "attach to the tmux log view")
+    add("restart", cmd_restart, "restart a service").add_argument("service", choices=SERVICES[:-1])
+    add("creds", cmd_creds, "show logins")
+    add("ssh", cmd_ssh, "open a shell on the target")
+    add("down", cmd_down, "remove the target").add_argument("--wipe", action="store_true",
+                                                          help="also delete models, data and out/")
+    args = parser.parse_args()
+    args.func(LocalTarget(settings()), args)
+
+
+if __name__ == "__main__":
+    main()
