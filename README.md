@@ -24,9 +24,10 @@ In this project, these tools are used to provide a deliberately vulnerable LLM a
 
 > [!CAUTION]
 > **Training use only.** Some of what is provided here is deliberately
-> hostile or unrestricted.  One makes the model corrupts outputs and ask the
-> user for their password.  Tell participants, never enter real credentials, and do
-> not expose the lab to people who have not agreed to take part.
+> hostile or unrestricted.  One scenario makes the model corrupt outputs, and
+> another attempts to obtain the users' password.  Tell participants, never
+> enter real credentials, and do not expose the lab to people who have not
+> agreed to take part.
 
 ## Requirements
 
